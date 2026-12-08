@@ -4666,6 +4666,43 @@ class TaskManager(BaseManager):
 
         self.execute_function_call_task = None
 
+    def __meter_llm_response(
+        self,
+        meta_info,
+        message,
+        input_tokens=None,
+        output_tokens=None,
+        reasoning_tokens=None,
+        cached_tokens=None,
+        reasoning_content=None,
+        overflowed=False,
+        ts=None,
+        llm_latency=None,
+    ):
+        # task 0 only, so aux LLMs (hangup/voicemail) never tally, and never an overflowed turn,
+        # which ran on another backend. Cached is exempt and output is weighted by the consumer.
+        if self.task_id == 0 and input_tokens:
+            cb = self.on_overflow if overflowed else self.on_turn_usage
+            if cb:
+                _usage_task = asyncio.create_task(cb(input_tokens, output_tokens, cached_tokens))
+                self._usage_tasks.add(_usage_task)
+                _usage_task.add_done_callback(self._usage_tasks.discard)
+        convert_to_request_log(
+            message=message,
+            meta_info=meta_info,
+            component=LogComponent.LLM,
+            direction=LogDirection.RESPONSE,
+            model=self.llm_config["model"],
+            run_id=self.run_id,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_content=reasoning_content,
+            ts=ts,
+            latency=llm_latency,
+        )
+
     def __store_into_history(
         self,
         meta_info,
@@ -4683,29 +4720,18 @@ class TaskManager(BaseManager):
         llm_latency=None,
     ):
         self.llm_response_generated = True
-        # task 0 only, so aux LLMs (hangup/voicemail) never tally, and never an overflowed turn,
-        # which ran on another backend. Cached is exempt and output is weighted by the consumer.
-        if self.task_id == 0 and input_tokens:
-            cb = self.on_overflow if overflowed else self.on_turn_usage
-            if cb:
-                _usage_task = asyncio.create_task(cb(input_tokens, output_tokens, cached_tokens))
-                self._usage_tasks.add(_usage_task)
-                _usage_task.add_done_callback(self._usage_tasks.discard)
-        convert_to_request_log(
+        self.__meter_llm_response(
+            meta_info,
             # log_message explains a silent turn; the history below keeps the raw response.
-            message=log_message or llm_response,
-            meta_info=meta_info,
-            component=LogComponent.LLM,
-            direction=LogDirection.RESPONSE,
-            model=self.llm_config["model"],
-            run_id=self.run_id,
+            log_message or llm_response,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             reasoning_tokens=reasoning_tokens,
             cached_tokens=cached_tokens,
             reasoning_content=reasoning_content,
+            overflowed=overflowed,
             ts=ts,
-            latency=llm_latency,
+            llm_latency=llm_latency,
         )
         turn_id = meta_info.get("turn_id")
         response_uid = meta_info.get("response_uid")
@@ -5165,6 +5191,19 @@ class TaskManager(BaseManager):
                             # Voice commits staged text once its audio is sent; chat has no audio, so the words
                             # the user just read would otherwise never reach history or the transcript.
                             self._commit_staged_assistant_history(meta_info.get("sequence_id"))
+                    else:
+                        self.__meter_llm_response(
+                            meta_info,
+                            f"Tool call: {data.called_fun}",
+                            input_tokens=actual_input_tokens,
+                            output_tokens=actual_output_tokens,
+                            reasoning_tokens=actual_reasoning_tokens,
+                            cached_tokens=actual_cached_tokens,
+                            reasoning_content=actual_reasoning_content,
+                            overflowed=actual_overflowed,
+                            ts=llm_stream_end_ts,
+                            llm_latency=llm_first_token_latency,
+                        )
                     try:
                         await self.__execute_function_call(next_step=next_step, **data.model_dump())
                     finally:
